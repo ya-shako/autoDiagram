@@ -1,304 +1,261 @@
-import ast
+from clang.cindex import Index, CursorKind
+from typing import List, Dict, Any, Optional
+from dataclasses import dataclass
 
-class CodeParser:
+@dataclass
+class FlowNode:
+    type: str  # 'process', 'decision', 'loop', 'start', 'end', 'function_call'
+    label: str
+    children: List['FlowNode']
+    height: int
+    condition: Optional[str] = None
+
+class FlowchartParser:
     def __init__(self):
-        self.elements = {}
-        self.node_counter = 0
-        self.loop_stack = []  # (loop_start_id, loop_exit_id)
+        self.index = Index.create()
+        self.current_height = 0
     
-    def parse(self, code):
-        """Парсинг кода в древовидную структуру"""
+    def parse_code(self, code: str) -> Dict[str, FlowNode]:
+        """Парсит код и возвращает словарь деревьев {function_signature: FlowNode}"""
+        with open("temp_parse.cpp", "w") as f:
+            f.write(code)
+        
+        tu = self.index.parse("temp_parse.cpp", args=['-std=c++17'])
+        functions = {}
+        
+        for cursor in tu.cursor.get_children():
+            if (cursor.location.file and 
+                cursor.location.file.name == "temp_parse.cpp" and
+                cursor.kind in [CursorKind.FUNCTION_DECL, CursorKind.CXX_METHOD]):
+                
+                func_name = self._get_function_signature(cursor)
+                self.current_height = 0
+                root_node = self._build_flow_tree(cursor)
+                functions[func_name] = root_node
+        
+        return functions
+    
+    def _get_function_signature(self, cursor) -> str:
+        """Генерирует полное имя функции/метода"""
+        # Ищем класс для методов
+        class_name = ""
+        parent = cursor.semantic_parent
+        if parent and parent.kind in [CursorKind.CLASS_DECL, CursorKind.STRUCT_DECL]:
+            class_name = parent.spelling + "::"
+        
+        return_type = cursor.result_type.spelling if cursor.result_type else "void"
+        name = cursor.spelling or "unknown"
+        
+        # Получаем параметры
+        params = []
+        for child in cursor.get_children():
+            if child.kind == CursorKind.PARM_DECL:
+                param_type = child.type.spelling
+                param_name = child.spelling or ""
+                params.append(f"{param_type} {param_name}")
+        
+        return f"{class_name}{name}({', '.join(params)})"
+    
+    def _build_flow_tree(self, cursor) -> FlowNode:
+        """Строит дерево блоков для функции"""
+        # Начальный узел функции
+        func_node = FlowNode(
+            type="start",
+            label=f"Start: {cursor.spelling}",
+            children=[],
+            height=self.current_height
+        )
+        self.current_height += 1
+        
+        # Обрабатываем тело функции
+        current_parent = func_node
+        
+        for child in cursor.get_children():
+            if child.kind == CursorKind.COMPOUND_STMT:
+                # Обрабатываем все statement'ы внутри тела функции
+                for stmt in child.get_children():
+                    node = self._process_statement(stmt, current_parent)
+                    if node:
+                        current_parent.children.append(node)
+                        current_parent = self._get_last_node(node)
+        
+        # Добавляем конечный узел (если нет return)
+        if not any(node.type == "end" for node in self._flatten_tree(func_node)):
+            end_node = FlowNode(type="end", label="End", children=[], height=self.current_height)
+            current_parent.children.append(end_node)
+        
+        return func_node
+    
+    def _process_statement(self, cursor, parent_node) -> Optional[FlowNode]:
+        """Обрабатывает отдельный statement и возвращает узел"""
+        if cursor.kind == CursorKind.DECL_STMT:
+            return self._process_declaration(cursor)
+        elif cursor.kind == CursorKind.IF_STMT:
+            return self._process_if_statement(cursor)
+        elif cursor.kind in [CursorKind.FOR_STMT, CursorKind.WHILE_STMT, CursorKind.DO_STMT]:
+            return self._process_loop(cursor)
+        elif cursor.kind == CursorKind.RETURN_STMT:
+            return self._process_return(cursor)
+        elif cursor.kind == CursorKind.CALL_EXPR:
+            return self._process_function_call(cursor)
+        elif cursor.kind == CursorKind.BINARY_OPERATOR:
+            return self._process_expression(cursor)
+        return None
+    
+    def _process_declaration(self, cursor) -> FlowNode:
+        """Обрабатывает объявление переменной"""
+        decl_text = self._get_cursor_text(cursor)
+        return FlowNode(
+            type="process",
+            label=decl_text,
+            children=[],
+            height=self.current_height
+        )
+    
+    def _process_if_statement(self, cursor) -> FlowNode:
+        """Обрабатывает if statement"""
+        condition = self._get_condition_text(cursor)
+        
+        # Узел условия
+        if_node = FlowNode(
+            type="decision",
+            label=f"if ({condition})",
+            children=[],
+            height=self.current_height,
+            condition=condition
+        )
+        self.current_height += 1
+        
+        # Обрабатываем then блок
+        then_block = None
+        else_block = None
+        
+        children = list(cursor.get_children())
+        if children:
+            # Первый ребенок - условие, второй - then блок
+            if len(children) > 1:
+                then_child = self._process_statement(children[1], if_node)
+                if then_child:
+                    if_node.children.append(then_child)
+            
+            # Обрабатываем else блок если есть
+            if len(children) > 2:
+                else_child = self._process_statement(children[2], if_node)
+                if else_child:
+                    if_node.children.append(else_child)
+            else:
+                # Добавляем пустой else блок для симметрии
+                empty_else = FlowNode(
+                    type="process", 
+                    label="// empty else", 
+                    children=[], 
+                    height=self.current_height
+                )
+                if_node.children.append(empty_else)
+        
+        return if_node
+    
+    def _process_loop(self, cursor) -> FlowNode:
+        """Обрабатывает циклы (for, while, do-while)"""
+        loop_type = "loop"
+        condition = self._get_condition_text(cursor)
+        
+        if cursor.kind == CursorKind.FOR_STMT:
+            label = f"for ({condition})"
+        elif cursor.kind == CursorKind.WHILE_STMT:
+            label = f"while ({condition})"
+        else:  # DO_STMT
+            label = f"do-while ({condition})"
+        
+        loop_node = FlowNode(
+            type=loop_type,
+            label=label,
+            children=[],
+            height=self.current_height,
+            condition=condition
+        )
+        self.current_height += 1
+        
+        # Обрабатываем тело цикла
+        children = list(cursor.get_children())
+        if len(children) > 1:  # Первый ребенок - условие/инициализация
+            body = self._process_statement(children[1], loop_node)
+            if body:
+                loop_node.children.append(body)
+        
+        return loop_node
+    
+    def _process_return(self, cursor) -> FlowNode:
+        """Обрабатывает return statement"""
+        return_text = self._get_cursor_text(cursor)
+        return FlowNode(
+            type="end",
+            label=return_text,
+            children=[],
+            height=self.current_height
+        )
+    
+    def _process_function_call(self, cursor) -> FlowNode:
+        """Обрабатывает вызов функции"""
+        call_text = self._get_cursor_text(cursor)
+        return FlowNode(
+            type="function_call",
+            label=call_text,
+            children=[],
+            height=self.current_height
+        )
+    
+    def _process_expression(self, cursor) -> FlowNode:
+        """Обрабатывает выражения"""
+        expr_text = self._get_cursor_text(cursor)
+        return FlowNode(
+            type="process",
+            label=expr_text,
+            children=[],
+            height=self.current_height
+        )
+    
+    def _get_condition_text(self, cursor) -> str:
+        """Извлекает текст условия"""
         try:
-            tree = ast.parse(code)
-            self.elements = {}
-            self.node_counter = 0
-            self.loop_stack = []
-            
-            # Создаем корневую ноду (высота 0)
-            root_id = self._create_node('terminal', 'Начало программы', height=0)
-            
-            # Обрабатываем все statements начиная с высоты 1
-            last_id = self._process_statements(tree.body, root_id, current_height=1)
-            
-            # Создаем конечную ноду
-            end_height = self._get_max_height() + 1
-            end_id = self._create_node('terminal', 'Конец программы', height=end_height)
-            
-            # Связываем последнюю ноду с концом
-            if last_id:
-                self.elements[last_id]['children'].append(end_id)
-            
-            return list(self.elements.values())
-            
-        except SyntaxError as e:
-            print(f"Ошибка синтаксиса: {e}")
-            return []
+            return self._get_cursor_text(list(cursor.get_children())[0])
+        except:
+            return "condition"
     
-    def _create_node(self, node_type, label, children=None, height=0):
-        """Создает новую ноду с указанной высотой"""
-        node_id = f"node_{self.node_counter}"
-        self.node_counter += 1
-        
-        self.elements[node_id] = {
-            'id': node_id,
-            'type': node_type,
-            'label': label,
-            'children': children or [],
-            'height': height
-        }
-        
-        return node_id
+    def _get_cursor_text(self, cursor) -> str:
+        """Получает текст курсора из исходного кода"""
+        try:
+            start = cursor.extent.start
+            end = cursor.extent.end
+            with open("temp_parse.cpp", "r") as f:
+                lines = f.readlines()
+                if start.line <= len(lines) and end.line <= len(lines):
+                    if start.line == end.line:
+                        return lines[start.line-1][start.column-1:end.column-1].strip()
+                    else:
+                        # Для многострочных конструкций
+                        result = []
+                        for i in range(start.line-1, end.line):
+                            if i == start.line-1:
+                                result.append(lines[i][start.column-1:].strip())
+                            elif i == end.line-1:
+                                result.append(lines[i][:end.column-1].strip())
+                            else:
+                                result.append(lines[i].strip())
+                        return ' '.join(result)
+        except:
+            pass
+        return cursor.spelling or "unknown"
     
-    def _process_statements(self, statements, parent_id, current_height):
-        """Обрабатывает последовательность statements"""
-        current_node_id = parent_id
-        
-        for stmt in statements:
-            current_node_id = self._process_statement(stmt, current_node_id, current_height)
-            current_height += 1  # Каждый следующий statement на 1 уровень ниже
-            
-        return current_node_id
+    def _get_last_node(self, node: FlowNode) -> FlowNode:
+        """Находит последний узел в цепочке для соединения"""
+        if not node.children:
+            return node
+        return self._get_last_node(node.children[-1])
     
-    def _process_statement(self, stmt, parent_id, current_height):
-        """Обрабатывает один statement"""
-        if isinstance(stmt, ast.If):
-            return self._process_if(stmt, parent_id, current_height)
-        elif isinstance(stmt, ast.While):
-            return self._process_while(stmt, parent_id, current_height)
-        elif isinstance(stmt, ast.For):
-            return self._process_for(stmt, parent_id, current_height)
-        else:
-            return self._process_simple_statement(stmt, parent_id, current_height)
-    
-    def _process_if(self, if_stmt, parent_id, current_height):
-        """Обрабатывает условие if (всегда 2 ребенка с ОДИНАКОВОЙ высотой)"""
-        # Создаем ноду условия
-        condition_label = f"Условие: {ast.unparse(if_stmt.test)}"
-        condition_id = self._create_node('decision', condition_label, height=current_height)
-        
-        # Связываем с родителем
-        self.elements[parent_id]['children'].append(condition_id)
-        
-        # Высота для детей условия (одинаковая для обеих веток!)
-        child_height = current_height + 1
-        
-        # Обрабатываем ветку THEN (первый ребенок)
-        then_last_id = None
-        if if_stmt.body:
-            then_last_id = self._process_statements(if_stmt.body, condition_id, child_height)
-        else:
-            # Пустая ветка THEN
-            then_last_id = self._create_node('process', '...', height=child_height)
-            self.elements[condition_id]['children'].append(then_last_id)
-        
-        # Обрабатываем ветку ELSE (второй ребенок) - ВСЕГДА создаем
-        else_last_id = None
-        if if_stmt.orelse:
-            else_last_id = self._process_statements(if_stmt.orelse, condition_id, child_height)
-        else:
-            # Пустая ветка ELSE
-            else_last_id = self._create_node('process', '...', height=child_height)
-            self.elements[condition_id]['children'].append(else_last_id)
-        
-        # Находим максимальную высоту среди веток для точки объединения
-        then_max_height = self._get_branch_max_height(then_last_id)
-        else_max_height = self._get_branch_max_height(else_last_id)
-        merge_height = max(then_max_height, else_max_height, child_height) + 1
-        
-        # Создаем точку объединения после условия
-        merge_id = self._create_node('process', 'После условия', height=merge_height)
-        
-        # Связываем концы веток с объединением
-        if then_last_id:
-            self._link_branch_end(then_last_id, merge_id)
-        if else_last_id:
-            self._link_branch_end(else_last_id, merge_id)
-        
-        return merge_id
-    
-    def _process_while(self, while_stmt, parent_id, current_height):
-        """Обрабатывает цикл while (2 ребенка)"""
-        # Создаем ноду цикла
-        loop_label = f"Цикл while: {ast.unparse(while_stmt.test)}"
-        loop_id = self._create_node('loop', loop_label, height=current_height)
-        
-        # Связываем с родителем
-        self.elements[parent_id]['children'].append(loop_id)
-        
-        # Создаем ноду выхода из цикла (второй ребенок)
-        exit_height = current_height + 1
-        exit_id = self._create_node('process', 'Выход из цикла', height=exit_height)
-        
-        # Сохраняем в стек циклов
-        self.loop_stack.append((loop_id, exit_id))
-        
-        # Обрабатываем тело цикла (первый ребенок)
-        body_first_id = None
-        body_height = current_height + 1
-        
-        if while_stmt.body:
-            body_first_id = self._process_statement(while_stmt.body[0], loop_id, body_height)
-            # Обрабатываем оставшиеся statements в теле
-            body_last_id = self._process_statements(while_stmt.body[1:], body_first_id, body_height + 1)
-            
-            # Замыкаем цикл: последний элемент → начало цикла
-            last_in_body = body_last_id or body_first_id
-            if last_in_body:
-                self.elements[last_in_body]['children'].append(loop_id)
-        else:
-            # Пустое тело - создаем пустую ноду
-            body_first_id = self._create_node('process', '...', height=body_height)
-            self.elements[body_first_id]['children'].append(loop_id)  # Замыкаем цикл
-        
-        # Устанавливаем детей цикла: [первый_элемент_тела, выход]
-        self.elements[loop_id]['children'] = [body_first_id, exit_id]
-        
-        # Убираем из стека
-        self.loop_stack.pop()
-        
-        return exit_id
-    
-    def _process_for(self, for_stmt, parent_id, current_height):
-        """Обрабатывает цикл for (2 ребенка)"""
-        target = ast.unparse(for_stmt.target)
-        iterable = ast.unparse(for_stmt.iter)
-        loop_label = f"Цикл for: {target} in {iterable}"
-        loop_id = self._create_node('loop', loop_label, height=current_height)
-        
-        self.elements[parent_id]['children'].append(loop_id)
-        
-        # Создаем ноду выхода из цикла (второй ребенок)
-        exit_height = current_height + 1
-        exit_id = self._create_node('process', 'Выход из цикла', height=exit_height)
-        
-        self.loop_stack.append((loop_id, exit_id))
-        
-        # Обрабатываем тело цикла (первый ребенок)
-        body_first_id = None
-        body_height = current_height + 1
-        
-        if for_stmt.body:
-            body_first_id = self._process_statement(for_stmt.body[0], loop_id, body_height)
-            # Обрабатываем оставшиеся statements в теле
-            body_last_id = self._process_statements(for_stmt.body[1:], body_first_id, body_height + 1)
-            
-            # Замыкаем цикл
-            last_in_body = body_last_id or body_first_id
-            if last_in_body:
-                self.elements[last_in_body]['children'].append(loop_id)
-        else:
-            # Пустое тело
-            body_first_id = self._create_node('process', '...', height=body_height)
-            self.elements[body_first_id]['children'].append(loop_id)
-        
-        # Устанавливаем детей цикла
-        self.elements[loop_id]['children'] = [body_first_id, exit_id]
-        
-        self.loop_stack.pop()
-        
-        return exit_id
-    
-    def _process_simple_statement(self, stmt, parent_id, current_height):
-        """Обрабатывает простой statement"""
-        if isinstance(stmt, ast.Assign):
-            label = f"{ast.unparse(stmt.targets[0])} = {ast.unparse(stmt.value)}"
-            node_type = 'process'
-        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-            label = f"Вызов: {ast.unparse(stmt.value)}"
-            node_type = 'process'
-        elif isinstance(stmt, ast.AugAssign):
-            target = ast.unparse(stmt.target)
-            op = self._get_operator(stmt.op)
-            value = ast.unparse(stmt.value)
-            label = f"{target} {op}= {value}"
-            node_type = 'process'
-        elif isinstance(stmt, ast.Continue):
-            # Continue → начало ближайшего цикла
-            if self.loop_stack:
-                loop_start_id, _ = self.loop_stack[-1]
-                return loop_start_id
-            else:
-                label = "continue"
-                node_type = 'process'
-        elif isinstance(stmt, ast.Break):
-            # Break → выход из ближайшего цикла
-            if self.loop_stack:
-                _, exit_id = self.loop_stack[-1]
-                return exit_id
-            else:
-                label = "break"
-                node_type = 'process'
-        else:
-            label = ast.unparse(stmt)
-            node_type = 'process'
-        
-        # Создаем ноду
-        node_id = self._create_node(node_type, label, height=current_height)
-        
-        # Связываем с родителем (если это не циклическая ссылка)
-        if parent_id != node_id:
-            self.elements[parent_id]['children'].append(node_id)
-        
-        return node_id
-    
-    def _get_branch_max_height(self, start_id):
-        """Находит максимальную высоту в ветке"""
-        if not start_id:
-            return 0
-        
-        max_height = self.elements[start_id]['height']
-        visited = set()
-        stack = [start_id]
-        
-        while stack:
-            node_id = stack.pop()
-            if node_id in visited:
-                continue
-            visited.add(node_id)
-            
-            node = self.elements[node_id]
-            max_height = max(max_height, node['height'])
-            
-            # Добавляем детей в стек
-            for child_id in node['children']:
-                if child_id not in visited:
-                    stack.append(child_id)
-        
-        return max_height
-    
-    def _link_branch_end(self, start_id, target_id):
-        """Связывает конец ветки с целевой нодой"""
-        current_id = start_id
-        
-        while current_id:
-            node = self.elements[current_id]
-            
-            # Если у ноды нет детей, добавляем связь
-            if not node['children']:
-                node['children'].append(target_id)
-                break
-            
-            # Идем по первому ребенку (основной поток)
-            next_id = node['children'][0] if node['children'] else None
-            
-            # Для условий и циклов обрабатываем всех детей
-            if node['type'] in ['decision', 'loop']:
-                for child_id in node['children']:
-                    self._link_branch_end(child_id, target_id)
-                break
-            else:
-                current_id = next_id
-    
-    def _get_max_height(self):
-        """Находит максимальную высоту среди всех нод"""
-        if not self.elements:
-            return 0
-        return max(node['height'] for node in self.elements.values())
-    
-    def _get_operator(self, op_node):
-        """Возвращает текстовое представление оператора"""
-        operators = {
-            ast.Add: '+', ast.Sub: '-', ast.Mult: '*', 
-            ast.Div: '/', ast.Mod: '%', ast.Pow: '**'
-        }
-        return operators.get(type(op_node), '?')
+    def _flatten_tree(self, node: FlowNode) -> List[FlowNode]:
+        """Преобразует дерево в плоский список для поиска"""
+        result = [node]
+        for child in node.children:
+            result.extend(self._flatten_tree(child))
+        return result

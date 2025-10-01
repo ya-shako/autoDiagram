@@ -1,35 +1,41 @@
-# temp_main.py
-from parser import CodeParser
+def test_flowchart_parser():
+    cpp_code = """
+class Calculator {
+public:
+    int add(int a, int b) {
+        int result = a + b;
+        if (result > 100) {
+            return result;
+        } else {
+            result += 10;
+        }
+        return result;
+    }
+};
 
-def test_parser():
-    print("=== Тест нового парсера ===\n")
-    
-    test_code = """
-numbers = [1, 2, 3, 4, 5]
-sum = 0
-
-for num in numbers:
-    if num % 2 == 0:
-        sum += num
-    else:
-        continue
-
-print(f"Сумма четных: {sum}")
+int main() {
+    Calculator calc;
+    int x = calc.add(5, 10);
+    return 0;
+}
 """
+
+    parser = FlowchartParser()
+    functions = parser.parse_code(cpp_code)
     
-    parser = CodeParser()
-    elements = parser.parse(test_code)
+    print("📊 ДЕРЕВЬЯ ФУНКЦИЙ:")
+    for func_name, root_node in functions.items():
+        print(f"\n🔹 {func_name}:")
+        _print_flow_tree(root_node)
+
+def _print_flow_tree(node: FlowNode, indent=0):
+    """Рекурсивно выводит дерево блоков"""
+    prefix = "  " * indent
+    children_info = f" → {len(node.children)} children" if node.children else ""
+    print(f"{prefix}{node.type:12} [h:{node.height}] {node.label}{children_info}")
     
-    print(f"Найдено {len(elements)} элементов:\n")
-    
-    for elem in elements:
-        print(elem)
-        # print(f"ID: {elem['id']}")
-        # print(f"Тип: {elem['type']}")
-        # print(f"Метка: {elem['label']}")
-        # print(f"Дети: {elem['children']}")
-        # print(f"Тип ветки: {elem['branch_type']}")
-        # print("-" * 50)
+    for child in node.children:
+        _print_flow_tree(child, indent + 1)
 
 if __name__ == "__main__":
-    test_parser()
+    test_flowchart_parser()
